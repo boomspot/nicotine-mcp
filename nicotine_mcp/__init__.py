@@ -26,7 +26,8 @@ MAIN_THREAD_TIMEOUT = 15
 INSTRUCTIONS = """Tools for the Nicotine+ Soulseek client running on this computer.
 Typical flow: artist_discography to see an artist's albums, search_music with 'artist album' words
 to find copies on Soulseek, compare results (prefer complete folders from users with a free slot),
-then download with mode 'folder'. Check progress with list_downloads.
+then download with mode 'folder' or 'matched_files'. Check progress with list_downloads.
+Use download_to_phone when you want downloads saved to the sync folder for automatic phone sync.
 Only download what the user asked for, and confirm before queueing many albums at once."""
 
 

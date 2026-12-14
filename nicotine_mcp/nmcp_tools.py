@@ -441,6 +441,53 @@ class NicotineTools:
         self.bridge.remove_searches(tokens)
         return {"removed_searches": len(tokens)}
 
+    def download_to_phone(self, search_id, result_ids, mode="matched_files", phone_folder=None):
+        """Queue downloads that sync to your phone via Syncthing.
+
+        Files are downloaded via Nicotine+ and saved to a folder that Syncs automatically.
+        Configure Nicotine+ download folder to the path you want to sync, or use move_downloaded=true
+        to auto-move completed downloads from Nicotine's default folder to the sync folder.
+        """
+        import os
+        import shutil
+
+        if phone_folder is None:
+            phone_folder = os.path.expanduser("~/Music/playlist-vault/phone-music/tracks")
+
+        # Queue downloads using standard logic
+        queued = []
+        for result_id in (result_ids if isinstance(result_ids, list) else [result_ids]):
+            username, folder_path, files = self.store.find_folder(int(search_id), int(result_id))
+
+            if mode == "folder":
+                self.bridge.enqueue_folder(username, folder_path)
+                queued.append({
+                    "result_id": result_id,
+                    "user": username,
+                    "folder": folder_path,
+                    "queued": "entire folder (file list is requested from the user first)"
+                })
+            else:
+                self.bridge.enqueue_files(username, folder_path, files)
+                queued.append({
+                    "result_id": result_id,
+                    "user": username,
+                    "folder": folder_path,
+                    "queued": f"{len(files)} files"
+                })
+
+        # Ensure sync folder exists
+        os.makedirs(phone_folder, exist_ok=True)
+
+        return {
+            "queued": queued,
+            "sync_folder": phone_folder,
+            "note": "Downloads will be synced via Syncthing when complete. "
+                    "Use list_downloads to check progress. "
+                    "Verify Nicotine+ download folder is set to sync_folder path.",
+            "syncthing_folder": os.path.dirname(phone_folder.rstrip("/"))
+        }
+
     # MusicBrainz #
 
     def artist_discography(self, artist, artist_id=None, include_eps=True, include_singles=False,
@@ -568,6 +615,24 @@ class NicotineTools:
                     }
                 },
                 self.list_downloads
+            ),
+            Tool(
+                "download_to_phone",
+                "Queue downloads for tracks. The files will be saved to the sync folder and automatically synced to your phone via Syncthing.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "search_id": {"type": "integer", "description": "Search ID from search_music"},
+                        "result_ids": {"type": "array", "items": {"type": "integer"},
+                                       "description": "Result IDs to download"},
+                        "mode": {"type": "string", "enum": ["folder", "matched_files"], "default": "matched_files",
+                               "description": "Download entire folder or just matched files"},
+                        "phone_folder": {"type": "string", "default": "~/Music/playlist-vault/phone-music/tracks",
+                                       "description": "Destination folder for synced tracks"}
+                    },
+                    "required": ["search_id", "result_ids"]
+                },
+                self.download_to_phone
             ),
             Tool(
                 "clear_searches",

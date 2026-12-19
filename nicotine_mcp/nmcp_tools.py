@@ -5,12 +5,13 @@ __init__.py) so the logic here can be tested without the application:
 
   bridge.status() -> dict
   bridge.start_search(query) -> token    (must also call store.create_search)
-  bridge.enqueue_folder(username, folder_path)
-  bridge.enqueue_files(username, folder_path, files)    files: [(virtual_path, size, attributes)]
+  bridge.enqueue_folder(username, folder_path, destination=None)
+  bridge.enqueue_files(username, folder_path, files, destination=None)    files: [(virtual_path, size, attributes)]
   bridge.list_downloads() -> [dict]
   bridge.remove_searches(tokens)
 """
 
+import os
 import threading
 import time
 
@@ -346,7 +347,7 @@ class NicotineTools:
             "results": matches[offset:offset + limit]
         }
 
-    def download(self, search_id, result_ids, mode="folder"):
+    def download(self, search_id, result_ids, mode="folder", destination=None):
 
         if isinstance(result_ids, int):
             result_ids = [result_ids]
@@ -357,21 +358,45 @@ class NicotineTools:
         if mode not in {"folder", "matched_files"}:
             raise ToolError("mode must be 'folder' or 'matched_files'")
 
+        if destination is not None:
+            if not isinstance(destination, str) or not destination.strip() or "\x00" in destination:
+                raise ToolError("destination must be a non-empty local directory path")
+
+            destination = os.path.expanduser(destination)
+
+            if not os.path.isabs(destination):
+                raise ToolError("destination must be an absolute path or start with ~/")
+
+            destination = os.path.realpath(destination)
+
+            if not os.path.isdir(destination):
+                raise ToolError(f"Destination directory does not exist or is not a directory: {destination}")
+
+        # Resolve all IDs before queueing anything, so an invalid ID cannot partially queue a batch.
+        results = [(result_id, *self.store.find_folder(int(search_id), int(result_id))) for result_id in result_ids]
         queued = []
 
-        for result_id in result_ids:
-            username, folder_path, files = self.store.find_folder(int(search_id), int(result_id))
-
+        for result_id, username, folder_path, files in results:
             if mode == "folder":
-                self.bridge.enqueue_folder(username, folder_path)
-                queued.append({"result_id": result_id, "user": username, "folder": folder_path,
-                               "queued": "entire folder (file list is requested from the user first)"})
+                local_folder = self.bridge.enqueue_folder(username, folder_path, destination=destination)
+                description = "entire folder (file list is requested from the user first)"
             else:
-                self.bridge.enqueue_files(username, folder_path, files)
-                queued.append({"result_id": result_id, "user": username, "folder": folder_path,
-                               "queued": f"{len(files)} files"})
+                local_folder = self.bridge.enqueue_files(username, folder_path, files, destination=destination)
+                description = f"{len(files)} files"
 
-        return {"queued": queued, "note": "Use list_downloads to follow progress."}
+            entry = {"result_id": result_id, "user": username, "folder": folder_path, "queued": description}
+
+            if destination is not None:
+                entry["local_folder"] = local_folder
+
+            queued.append(entry)
+
+        result = {"queued": queued, "note": "Use list_downloads to follow progress."}
+
+        if destination is not None:
+            result["destination"] = destination
+
+        return result
 
     def list_downloads(self, status="all", contains=None, limit=25):
 
@@ -388,7 +413,7 @@ class NicotineTools:
             totals[group] += 1
 
             folder_path = transfer["path"].rpartition("\\")[0]
-            key = (transfer["user"], folder_path)
+            key = (transfer["user"], folder_path, transfer.get("local_folder"))
             entry = groups.get(key)
 
             if entry is None:
@@ -542,14 +567,19 @@ class NicotineTools:
             Tool(
                 "download",
                 "Queue downloads for search results. mode 'folder' downloads the entire remote folder (best for "
-                "albums, includes cover art), 'matched_files' only the files that appeared in the search results.",
+                "albums, includes cover art), 'matched_files' only the files that appeared in the search results. "
+                "Optionally specify an existing local download root instead of the default download folder.",
                 {
                     "type": "object",
                     "properties": {
                         "search_id": {"type": "integer"},
                         "result_ids": {"type": "array", "items": {"type": "integer"},
                                        "description": "result_id values from the search results"},
-                        "mode": {"type": "string", "enum": ["folder", "matched_files"], "default": "folder"}
+                        "mode": {"type": "string", "enum": ["folder", "matched_files"], "default": "folder"},
+                        "destination": {"type": "string",
+                                        "description": "Optional existing local directory (absolute path or ~/). "
+                                                       "Nicotine+ creates the remote folder beneath it. "
+                                                       "Omit to use normal download settings."}
                     },
                     "required": ["search_id", "result_ids"]
                 },
@@ -557,7 +587,7 @@ class NicotineTools:
             ),
             Tool(
                 "list_downloads",
-                "List downloads in Nicotine+, grouped by remote folder, with status counts and progress.",
+                "List downloads in Nicotine+, grouped by remote and local folder, with status counts and progress.",
                 {
                     "type": "object",
                     "properties": {

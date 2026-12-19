@@ -33,14 +33,43 @@ connections from this computer, and only while Nicotine+ is running with the plu
 | `nicotine_status` | Connection state, username, download folder |
 | `search_music` | Search Soulseek, wait for results, return ranked folders (albums) |
 | `get_search_results` | More results for a search, with filters (format, bitrate, free slot, words, user) and paging |
-| `download` | Queue whole folders (`mode: folder`) or just the matched files |
-| `list_downloads` | Downloads grouped by folder, with status and progress |
+| `download` | Queue whole folders (`mode: folder`) or just the matched files, with an optional custom destination |
+| `list_downloads` | Downloads grouped by remote and local folder, with status and progress |
 | `clear_searches` | Close search tabs opened through MCP |
 | `artist_discography` | An artist's albums and EPs from MusicBrainz |
 | `album_tracklist` | Track list of an album, to check a result is complete |
 
 Results are ranked by free upload slot, then format preference (lossless by default), then number
 of tracks, speed and queue length.
+
+### Custom download destinations
+
+The optional `destination` argument on `download` selects a local download root for this
+request only. Use an existing directory (an absolute path or `~/` path on the machine running
+Nicotine+). For example, to queue files into a directory already synced by Syncthing:
+
+```json
+{
+  "search_id": 123,
+  "result_ids": [1],
+  "mode": "matched_files",
+  "destination": "~/Music/PhoneSync"
+}
+```
+
+Create and configure the sync directory separately first. Nicotine+ retains the usual album
+subfolder layout under that directory (for example, `~/Music/PhoneSync/Album`) and creates
+subfolders when it completes downloads. The response includes the chosen root and local folder
+for each result; use `list_downloads` to verify progress and paths.
+
+This also works for mounted drives, NAS folders, and local media libraries. Syncthing or another
+sync service is entirely optional and must be configured independently. The plugin does not
+move existing files, change global Nicotine+ settings, or monitor synchronization.
+
+Omit `destination` to keep the normal Nicotine+ download location. Both download modes support
+custom destinations on Nicotine+ 3.3.x; on 3.4 use `matched_files`. A transfer that is already
+unfinished at a different destination, or a pending folder request with a different destination,
+must finish or be removed before redirecting it.
 
 ## Settings
 
@@ -55,7 +84,8 @@ In Preferences → Plugins → Nicotine MCP:
 
 The MCP server only listens on `127.0.0.1` and rejects requests from other hosts or web pages,
 but it has no password: any program running on your computer can call it while the plugin is
-enabled. Disable the plugin if that matters to you.
+enabled. Custom destinations can write downloaded files to directories writable by Nicotine+;
+only specify trusted directories intended for downloads. Disable the plugin if that matters to you.
 
 Soulseek is a community of people sharing their own collections, and mass automated downloading
 is frowned upon. The plugin spaces searches at least 3 seconds apart, and tells the assistant to
@@ -84,9 +114,10 @@ imports them as top-level modules. Everything that touches Nicotine+ state goes 
 
 ### Nicotine+ 3.4 / master
 
-The plugin loads and works on current master, except `download` with `mode: folder`, because
-3.4 replaced `enqueue_folder()` with a GUI-driven flow. It returns an error asking for
-`matched_files` instead.
+Nicotine+ 3.4 replaced `enqueue_folder()` with a GUI-driven flow. On builds without
+`enqueue_folder()`, the plugin returns an error asking for `matched_files` instead.
+Master is a development branch; other upstream API changes may require additional compatibility
+updates (the supported release series is 3.3.x).
 
 ## License
 

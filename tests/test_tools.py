@@ -1,6 +1,10 @@
 import io
 import json
+import os
+import tempfile
 import unittest
+
+from unittest.mock import patch
 
 from nmcp_musicbrainz import MusicBrainz
 from nmcp_server import ToolError
@@ -42,11 +46,13 @@ class FakeBridge:
         self.store.create_search(self.next_token, query)
         return self.next_token
 
-    def enqueue_folder(self, username, folder_path):
-        self.folders.append((username, folder_path))
+    def enqueue_folder(self, username, folder_path, destination=None):
+        self.folders.append((username, folder_path, destination))
+        return os.path.join(destination, folder_path.rpartition("\\")[2]) if destination else None
 
-    def enqueue_files(self, username, folder_path, file_list):
-        self.file_batches.append((username, folder_path, file_list))
+    def enqueue_files(self, username, folder_path, file_list, destination=None):
+        self.file_batches.append((username, folder_path, file_list, destination))
+        return os.path.join(destination, folder_path.rpartition("\\")[2]) if destination else None
 
     def list_downloads(self):
         return self.downloads
@@ -153,10 +159,11 @@ class ToolsTest(unittest.TestCase):
         ids = {item["user"]: item["result_id"] for item in self.tools.get_search_results(token)["results"]}
 
         self.tools.download(token, [ids["freeflac"]])
-        self.assertEqual(self.bridge.folders, [("freeflac", "share\\Artist\\Album")])
+        self.assertEqual(self.bridge.folders, [("freeflac", "share\\Artist\\Album", None)])
 
         self.tools.download(token, ids["fastmp3"], mode="matched_files")
-        username, folder_path, file_list = self.bridge.file_batches[0]
+        username, folder_path, file_list, destination = self.bridge.file_batches[0]
+        self.assertIsNone(destination)
         self.assertEqual((username, folder_path, len(file_list)), ("fastmp3", "mp3\\Artist\\Album (2001)", 10))
         self.assertEqual(file_list[0][0], "mp3\\Artist\\Album (2001)\\01 - Track 1.mp3")
 
@@ -165,6 +172,73 @@ class ToolsTest(unittest.TestCase):
 
         with self.assertRaises(ToolError):
             self.tools.download(12345, [1])
+
+    def test_download_custom_destination(self):
+
+        token = self.bridge.start_search("artist album")
+        self.add_results(token)
+        ids = {item["user"]: item["result_id"] for item in self.tools.get_search_results(token)["results"]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = os.path.realpath(directory)
+
+            for mode, user in (("folder", "freeflac"), ("matched_files", "fastmp3")):
+                with self.subTest(mode=mode):
+                    result = self.tools.download(token, [ids[user]], mode=mode, destination=root)
+                    self.assertEqual(result["destination"], root)
+                    remote_folder = result["queued"][0]["folder"]
+                    self.assertEqual(result["queued"][0]["local_folder"],
+                                     os.path.join(root, remote_folder.rpartition("\\")[2]))
+
+            self.assertEqual(self.bridge.folders[0][-1], root)
+            self.assertEqual(self.bridge.file_batches[0][-1], root)
+            self.assertEqual(os.listdir(root), [])
+
+            # Expand ~/ relative to the server's home, not the MCP client's.
+            with patch("nmcp_tools.os.path.expanduser", return_value=root) as expanduser:
+                result = self.tools.download(token, [ids["freeflac"]], destination="~/Sync")
+                expanduser.assert_called_once_with("~/Sync")
+                self.assertEqual(result["destination"], root)
+
+    def test_download_rejects_invalid_destinations_before_queueing(self):
+
+        token = self.bridge.start_search("artist album")
+        self.add_results(token)
+
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, "file")
+            with open(filename, "w", encoding="utf-8"):
+                pass
+
+            for destination in ("", "  ", "relative/path", 123, "a\x00b",
+                                os.path.join(directory, "missing"), filename):
+                with self.subTest(destination=destination):
+                    with self.assertRaises(ToolError):
+                        self.tools.download(token, [1], destination=destination)
+            with self.assertRaises(ToolError):
+                self.tools.download(token, [1, 999], destination=directory)
+
+        self.assertEqual(self.bridge.folders, [])
+        self.assertEqual(self.bridge.file_batches, [])
+
+    def test_download_destination_schema_is_optional(self):
+
+        definition = next(tool for tool in self.tools.definitions() if tool.name == "download")
+        self.assertEqual(definition.input_schema["properties"]["destination"]["type"], "string")
+        self.assertNotIn("destination", definition.input_schema["required"])
+
+    def test_list_downloads_separates_local_destinations(self):
+        self.bridge.downloads = [
+            {"user": "a", "path": "x\\Album\\01.flac", "size": 100, "status": "Finished", "offset": 100,
+             "speed": 0, "queue_position": 0, "local_folder": "first"},
+            {"user": "a", "path": "x\\Album\\02.flac", "size": 100, "status": "Queued", "offset": 0,
+             "speed": 0, "queue_position": 0, "local_folder": "second"}
+        ]
+
+        result = self.tools.list_downloads()
+        self.assertEqual(result["folders_shown"], 2)
+        self.assertEqual({folder["local_folder"] for folder in result["folders"]}, {"first", "second"})
+        self.assertEqual(result["totals"], {"finished": 1, "queued": 1})
 
     def test_list_downloads_groups_by_folder(self):
 

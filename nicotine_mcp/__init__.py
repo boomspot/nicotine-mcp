@@ -5,12 +5,15 @@ Nicotine+ adds this folder to sys.path, so helper modules are imported as
 top-level modules. They use an nmcp_ prefix to avoid name clashes.
 """
 
+import os
 import threading
 
+from pynicotine import utils
 from pynicotine.events import events
 from pynicotine.logfacility import log
 from pynicotine.pluginsystem import BasePlugin
 from pynicotine.slskmessages import UserStatus
+from pynicotine.transfers import TransferStatus
 
 from nmcp_musicbrainz import MusicBrainz
 from nmcp_server import McpApp
@@ -26,7 +29,8 @@ MAIN_THREAD_TIMEOUT = 15
 INSTRUCTIONS = """Tools for the Nicotine+ Soulseek client running on this computer.
 Typical flow: artist_discography to see an artist's albums, search_music with 'artist album' words
 to find copies on Soulseek, compare results (prefer complete folders from users with a free slot),
-then download with mode 'folder'. Check progress with list_downloads.
+then download with mode 'folder' or 'matched_files'. Supply destination only if the user wants a
+specific existing local download root instead of the default. Check progress with list_downloads.
 Only download what the user asked for, and confirm before queueing many albums at once."""
 
 
@@ -94,27 +98,90 @@ class NicotineBridge:
         self.store.create_search(token, query)
         return token
 
-    def enqueue_folder(self, username, folder_path):
+    def enqueue_folder(self, username, folder_path, destination=None):
+        return self._run(self._enqueue_folder, username, folder_path, destination)
+
+    def _enqueue_folder(self, username, folder_path, destination):
+
+        downloads = self.core.downloads
 
         # Nicotine+ 3.4 replaced enqueue_folder() with a GUI-driven request_folder() flow
-        if not hasattr(self.core.downloads, "enqueue_folder"):
+        if not hasattr(downloads, "enqueue_folder"):
             raise ToolError("Folder downloads aren't supported with this Nicotine+ version yet, "
                             "use mode 'matched_files'")
 
-        self._run(self.core.downloads.enqueue_folder, username, folder_path)
+        if destination is None:
+            downloads.enqueue_folder(username, folder_path)
+            return None
 
-    def enqueue_files(self, username, folder_path, files):
-        self._run(self._enqueue_files, username, folder_path, files)
+        local_folder = self._custom_folder_destination(username, folder_path, destination)
 
-    def _enqueue_files(self, username, folder_path, files):
+        # 3.3.x keeps the first destination for a pending folder request, even when called again.
+        # Refuse to claim a new destination that the core would silently ignore.
+        requested = downloads._requested_folders.get(username, {}).get(folder_path)  # pylint: disable=protected-access
+        if requested is not None and requested.download_folder_path != destination:
+            raise ToolError("This folder already has a pending request with a different destination")
+
+        transfers = (transfer for transfer in downloads.transfers.values()
+                     if transfer.username == username and transfer.virtual_path.rpartition("\\")[0] == folder_path)
+        self._check_destination_conflicts(transfers, local_folder)
+        downloads.enqueue_folder(username, folder_path, download_folder_path=destination)
+        return local_folder
+
+    def enqueue_files(self, username, folder_path, files, destination=None):
+        return self._run(self._enqueue_files, username, folder_path, files, destination)
+
+    def _enqueue_files(self, username, folder_path, files, destination):
 
         downloads = self.core.downloads
-        destination = downloads.get_folder_destination(username, folder_path)
+
+        if destination is None:
+            local_folder = downloads.get_folder_destination(username, folder_path)
+        else:
+            local_folder = self._custom_folder_destination(username, folder_path, destination)
+            transfers = (downloads.transfers.get(username + virtual_path) for virtual_path, _size, _attrs in files)
+            self._check_destination_conflicts(transfers, local_folder)
 
         for virtual_path, size, attributes in files:
             downloads.enqueue_download(
-                username, virtual_path, folder_path=destination, size=size, file_attributes=attributes
+                username, virtual_path, folder_path=local_folder, size=size, file_attributes=attributes
             )
+
+        return local_folder
+
+    def _custom_folder_destination(self, username, folder_path, destination):
+        """Use the native album folder layout, validating the actual local path before queueing."""
+
+        # Nicotine+ 3.3.x sanitizes the whole path on enqueue; 3.4 sanitizes only remote components.
+        clean_path = getattr(utils, "clean_path", os.path.normpath)
+        if clean_path(destination) != destination:
+            raise ToolError("Destination contains path characters this Nicotine+ version would change")
+
+        local_folder = clean_path(self.core.downloads.get_folder_destination(
+            username, folder_path, download_folder_path=destination
+        ))
+
+        try:
+            contained = os.path.commonpath((destination, os.path.realpath(local_folder))) == destination
+        except ValueError:
+            contained = False  # Different drives on Windows
+
+        if not contained:
+            raise ToolError("Remote folder would resolve outside the requested destination")
+
+        if os.path.exists(local_folder) and not os.path.isdir(local_folder):
+            raise ToolError(f"Local folder is not a directory: {local_folder}")
+
+        return local_folder
+
+    @staticmethod
+    def _check_destination_conflicts(transfers, local_folder):
+        # The core silently ignores duplicate unfinished transfers (including paused/failed ones).
+        for transfer in transfers:
+            if (transfer is not None and transfer.status != TransferStatus.FINISHED
+                    and transfer.folder_path != local_folder):
+                raise ToolError("A file is already in the download list with a different destination. "
+                                "Finish or remove that transfer before queueing it here.")
 
     def list_downloads(self):
         return self._run(self._list_downloads)

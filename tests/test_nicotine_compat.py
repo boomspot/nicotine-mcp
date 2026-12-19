@@ -130,7 +130,9 @@ class NicotineCompatTest(unittest.TestCase):
         is_error, queued = self.call_tool(
             "download", {"search_id": token, "result_ids": [folder["result_id"]], "mode": "matched_files"})
         self.assertFalse(is_error, queued)
-        self.assertIn("peer" + "music\\Artist - Album\\01 - Intro.flac", self.core.downloads.transfers)
+        transfer = self.core.downloads.transfers["peer" + "music\\Artist - Album\\01 - Intro.flac"]
+        expected = self.core.downloads.get_folder_destination("peer", folder["folder"])
+        self.assertEqual(transfer.folder_path, expected)
 
         is_error, downloads = self.call_tool("list_downloads")
         self.assertFalse(is_error, downloads)
@@ -146,6 +148,93 @@ class NicotineCompatTest(unittest.TestCase):
         is_error, cleared = self.call_tool("clear_searches")
         self.assertFalse(is_error, cleared)
         self.assertNotIn(token, self.core.search.searches)
+
+    def add_album_result(self, username, folder_path):
+        token = self.plugin.tools.bridge.start_search("artist album flac")
+        files = [(1, folder_path + "\\01.flac", 20000000, None, {1: 200}),
+                 (1, folder_path + "\\02.flac", 30000000, None, {1: 250})]
+        self.plugin.store.add_response(token, username, files, free_slot=True, speed=500000, queue=0)
+        return {"search_id": token, "result_ids": [1]}
+
+    def test_matched_files_custom_destination(self):
+
+        username, folder_path = "custom-peer", "music\\Artist - Custom Album"
+        arguments = self.add_album_result(username, folder_path)
+        with tempfile.TemporaryDirectory(dir=self.data_folder) as directory:
+            root = os.path.realpath(directory)
+            expected = os.path.join(root, "Artist - Custom Album")
+            is_error, result = self.call_tool("download", dict(arguments, mode="matched_files", destination=root))
+            self.assertFalse(is_error, result)
+            self.assertEqual(result["destination"], root)
+            self.assertEqual(result["queued"][0]["local_folder"], expected)
+
+            for basename in ("01.flac", "02.flac"):
+                transfer = self.core.downloads.transfers[username + folder_path + "\\" + basename]
+                self.assertEqual(transfer.folder_path, expected)
+
+            is_error, downloads = self.call_tool("list_downloads")
+            self.assertFalse(is_error, downloads)
+            album = next(folder for folder in downloads["folders"] if folder["user"] == username)
+            self.assertEqual(album["local_folder"], expected)
+
+            # Duplicate unfinished transfers must not silently stay in the first directory.
+            with tempfile.TemporaryDirectory(dir=self.data_folder) as other:
+                is_error, message = self.call_tool("download", dict(arguments, mode="matched_files", destination=other))
+                self.assertTrue(is_error)
+                self.assertIn("different destination", message)
+
+            self.assertEqual(os.listdir(root), [])
+
+    def test_folder_custom_destination(self):
+
+        username, folder_path = "folder-peer", "music\\Artist - Folder Album"
+        arguments = self.add_album_result(username, folder_path)
+
+        with tempfile.TemporaryDirectory(dir=self.data_folder) as directory:
+            root = os.path.realpath(directory)
+            is_error, result = self.call_tool("download", dict(arguments, destination=root))
+
+            if not hasattr(self.core.downloads, "enqueue_folder"):
+                self.assertTrue(is_error)
+                self.assertIn("matched_files", result)
+                return
+
+            expected = os.path.join(root, "Artist - Folder Album")
+            self.assertFalse(is_error, result)
+            self.assertEqual(result["queued"][0]["local_folder"], expected)
+
+            # A second folder request cannot silently overwrite the first one's root.
+            with tempfile.TemporaryDirectory(dir=self.data_folder) as other:
+                is_error, message = self.call_tool("download", dict(arguments, destination=other))
+                self.assertTrue(is_error)
+                self.assertIn("pending request", message)
+
+            # Simulate the delayed peer response: actual file transfers must retain the custom root.
+            msg = self.slskmessages.FolderContentsResponse(directory=folder_path, shares={
+                folder_path: [(1, "01.flac", 20000000, None, {1: 200}),
+                              (1, "cover.jpg", 100000, None, {})]
+            })
+            msg.username = username
+            self.events.emit("folder-contents-response", msg)
+            for basename in ("01.flac", "cover.jpg"):
+                transfer = self.core.downloads.transfers[username + folder_path + "\\" + basename]
+                self.assertEqual(transfer.folder_path, expected)
+
+    def test_custom_destination_rejects_existing_symlink_escape(self):
+
+        username, folder_path = "escape-peer", "music\\Album"
+        arguments = self.add_album_result(username, folder_path)
+        with tempfile.TemporaryDirectory(dir=self.data_folder) as directory:
+            with tempfile.TemporaryDirectory(dir=self.data_folder) as outside:
+                os.symlink(outside, os.path.join(directory, "Album"))
+
+                for mode in ("matched_files", "folder"):
+                    if mode == "folder" and not hasattr(self.core.downloads, "enqueue_folder"):
+                        continue
+                    is_error, message = self.call_tool("download", dict(arguments, mode=mode, destination=directory))
+                    self.assertTrue(is_error)
+                    self.assertIn("outside the requested destination", message)
+                    self.assertNotIn(username + folder_path + "\\01.flac", self.core.downloads.transfers)
 
     def test_reload_frees_port_and_callbacks(self):
 
